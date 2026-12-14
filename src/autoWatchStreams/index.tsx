@@ -32,6 +32,24 @@ const settings = definePluginSettings({
         description: "Automatically watch call streams and hide voice-only tiles and your own screen share",
         default: true,
         onChange: scheduleSync
+    },
+    directMessages: {
+        type: OptionType.BOOLEAN,
+        description: "Run in one-to-one calls",
+        default: true,
+        onChange: scheduleSync
+    },
+    groupDMs: {
+        type: OptionType.BOOLEAN,
+        description: "Run in group DM calls",
+        default: true,
+        onChange: scheduleSync
+    },
+    serverVoice: {
+        type: OptionType.BOOLEAN,
+        description: "Run in server voice and stage channels",
+        default: true,
+        onChange: scheduleSync
     }
 });
 
@@ -48,6 +66,16 @@ let running = false;
 
 function isSupportedChannel(channel: Channel | undefined): channel is Channel {
     return !!(channel?.isPrivate() || channel?.isGuildVoice() || channel?.isGuildStageVoice());
+}
+
+function getCallType(channel: Channel) {
+    if (channel.isDM()) return { setting: "directMessages", label: "Auto Watch in DMs" } as const;
+    if (channel.isGroupDM()) return { setting: "groupDMs", label: "Auto Watch in Group DMs" } as const;
+    return { setting: "serverVoice", label: "Auto Watch in Servers" } as const;
+}
+
+function isAutomatic(channel: Channel) {
+    return settings.store.automatic && settings.store[getCallType(channel).setting];
 }
 
 function setHidden(
@@ -97,11 +125,12 @@ function syncCall() {
         call = { channelId: channel.id, streamKeyPrefix, handledStreams: new Set() };
     }
 
-    if (!settings.store.automatic) restoreVisibility(call);
+    const automatic = isAutomatic(channel);
+    if (!automatic) restoreVisibility(call);
     if (!ApplicationStreamingStore || !ChannelRTCStore) return;
 
     const connected = RTCConnectionStore?.getChannelId() === channel.id && RTCConnectionStore.isConnected();
-    if (connected && settings.store.automatic && !call.previousVisibility) {
+    if (connected && automatic && !call.previousVisibility) {
         call.previousVisibility = {
             voiceOnlyHidden: ChannelRTCStore.getVoiceParticipantsHidden(channel.id),
             ownStreamHidden: ApplicationStreamingStore.isSelfStreamHidden(channel.id)
@@ -132,7 +161,7 @@ function syncCall() {
             handledStreams.add(key);
             continue;
         }
-        if (!connected || !settings.store.automatic || ApplicationStreamingStore.isStreamMarkedFull(key)) continue;
+        if (!connected || !automatic || ApplicationStreamingStore.isStreamMarkedFull(key)) continue;
         handledStreams.add(key);
         void FluxDispatcher.dispatch({ type: "STREAM_WATCH", streamKey: key, allowMultiple: true }).catch(error => {
             handledStreams.delete(key);
@@ -163,25 +192,37 @@ export default definePlugin({
 
     contextMenus: {
         "more-settings-context"(children, props?: { channel?: Channel; }) {
+            // Re-render the checkboxes when a setting changes.
+            settings.use();
             const voiceId = SelectedChannelStore?.getVoiceChannelId();
-            if (!voiceId || !isSupportedChannel(ChannelStore?.getChannel(voiceId))) return;
+            const channel = voiceId ? ChannelStore?.getChannel(voiceId) : undefined;
+            if (!isSupportedChannel(channel)) return;
             if (props?.channel && props.channel.id !== voiceId) return;
 
-            const item = (
+            const { setting, label } = getCallType(channel);
+            const items = [
                 <Menu.MenuCheckboxItem
                     id="vc-auto-watch-streams"
                     key="vc-auto-watch-streams"
                     label="Auto Watch Streams"
                     checked={settings.store.automatic}
                     action={() => settings.store.automatic = !settings.store.automatic}
+                />,
+                <Menu.MenuCheckboxItem
+                    id="vc-auto-watch-streams-call-type"
+                    key="vc-auto-watch-streams-call-type"
+                    label={label}
+                    checked={settings.store[setting]}
+                    disabled={!settings.store.automatic}
+                    action={() => settings.store[setting] = !settings.store[setting]}
                 />
-            );
+            ];
             const group = findGroupChildrenByChildId("no-video-hide", children);
             if (group) {
                 const index = group.findIndex(child => child?.props.id === "no-video-hide");
-                group.splice(index + 1, 0, item);
+                group.splice(index + 1, 0, ...items);
             } else {
-                children.push(<Menu.MenuGroup key="vc-auto-watch-streams-group">{item}</Menu.MenuGroup>);
+                children.push(<Menu.MenuGroup key="vc-auto-watch-streams-group">{items}</Menu.MenuGroup>);
             }
         }
     },
@@ -196,7 +237,8 @@ export default definePlugin({
     }],
 
     withStreamPreviews(channelId: string, filtered: Participant[], participants: Participant[]) {
-        if (!running || !settings.store.automatic || call?.channelId !== channelId) return filtered;
+        const channel = ChannelStore?.getChannel(channelId);
+        if (!running || !channel || !isAutomatic(channel) || call?.channelId !== channelId) return filtered;
 
         const currentUserId = AuthenticationStore?.getId();
         if (!currentUserId) return filtered;
